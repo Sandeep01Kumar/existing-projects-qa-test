@@ -4,13 +4,13 @@ A minimal, dependency-free HTTP server built on Node.js's own `http` module. The
 
 Start it in one terminal:
 
-```bash
+```powershell
 node server.js
 ```
 
 Then ask it for the greeting from a second terminal:
 
-```bash
+```powershell
 curl.exe http://localhost:3000/hello
 Hello world
 ```
@@ -19,19 +19,19 @@ Hello world
 
 Node.js **18.0.0 or newer**. That is the minimum, not a recommendation: the code uses no API newer than Node.js 18.0.0, so every newer release runs it unchanged.
 
-```bash
+```powershell
 node --version
 v22.23.5
 ```
 
 Anything at or above `v18.0.0` will do. `npm` ships with Node.js and is used here only to run the two scripts in `package.json`:
 
-```bash
+```powershell
 npm --version
 10.9.9
 ```
 
-The commands in this document are shown for Windows PowerShell, where the HTTP client is `curl.exe`. The same steps work in a POSIX shell (`bash`, `zsh`, WSL) with `curl` for `curl.exe`, `PORT=3000 node server.js` for `$env:PORT='3000'; node server.js`, and `echo $?` for `echo $LASTEXITCODE`.
+The commands in this document are shown for Windows PowerShell, where the HTTP client is `curl.exe`. The same steps work in a POSIX shell (`bash`, `zsh`, WSL): `curl` for `curl.exe`, `PORT=3000 node server.js` for `$env:PORT='3000'; node server.js`, `echo $?` for `echo $LASTEXITCODE`, `ss -ltn 'sport = :3000'` (or `lsof -iTCP:3000 -sTCP:LISTEN`) for `Get-NetTCPConnection -State Listen -LocalPort 3000`, `/dev/null` for `NUL`, and `ps -o rss= -p <pid>` for `(Get-Process -Id <pid>).WorkingSet64`.
 
 ## Installation
 
@@ -41,14 +41,14 @@ Nothing to install. The server has no dependencies at all: no `npm install` step
 
 From the project root, either entry point works. Run the server directly:
 
-```bash
+```powershell
 node server.js
 Server listening on port 3000
 ```
 
 Or run the npm script, which runs the same command:
 
-```bash
+```powershell
 npm start
 
 > nodejs-tutorial-hello-world@1.0.0 start
@@ -74,14 +74,14 @@ A rejected value writes one line to stderr, exits with status `1`, and binds not
 
 Choose a different port:
 
-```bash
+```powershell
 $env:PORT='8080'; node server.js
 Server listening on port 8080
 ```
 
 Rejected values, with the exit status the shell reports:
 
-```bash
+```powershell
 $env:PORT='abc'; node server.js
 Invalid PORT value "abc": expected an integer between 1024 and 65535.
 echo $LASTEXITCODE
@@ -90,7 +90,7 @@ echo $LASTEXITCODE
 
 A decimal and a privileged port are rejected the same way:
 
-```bash
+```powershell
 $env:PORT='3000.5'; node server.js
 Invalid PORT value "3000.5": expected an integer between 1024 and 65535.
 $env:PORT='80'; node server.js
@@ -105,7 +105,7 @@ Once the server is listening, requests are plain HTTP. Each transcript below sho
 
 `GET /hello` answers the fixed greeting:
 
-```bash
+```powershell
 curl.exe -i http://localhost:3000/hello
 HTTP/1.1 200 OK
 Content-Type: text/plain
@@ -116,7 +116,7 @@ Hello world
 
 A query string changes nothing — the path is matched without it:
 
-```bash
+```powershell
 curl.exe -i 'http://localhost:3000/hello?name=ada'
 HTTP/1.1 200 OK
 Content-Type: text/plain
@@ -127,7 +127,7 @@ Hello world
 
 Any other path is a 404:
 
-```bash
+```powershell
 curl.exe -i http://localhost:3000/invalid
 HTTP/1.1 404 Not Found
 Content-Type: text/plain
@@ -138,7 +138,7 @@ Not Found
 
 The method is part of the route, so `POST /hello` is an unknown route rather than a "method not allowed" answer — there is no `405`:
 
-```bash
+```powershell
 curl.exe -i -X POST http://localhost:3000/hello
 HTTP/1.1 404 Not Found
 Content-Type: text/plain
@@ -149,7 +149,7 @@ Not Found
 
 Matching is exact: no trailing-slash tolerance and no case-insensitivity.
 
-```bash
+```powershell
 curl.exe -i http://localhost:3000/hello/
 HTTP/1.1 404 Not Found
 Content-Type: text/plain
@@ -183,7 +183,7 @@ The three fields are an ISO-8601 timestamp in UTC from `toISOString()` (millisec
 
 **Failure**: the port is already taken, so a second server cannot bind it.
 
-```bash
+```powershell
 node server.js
 Port 3000 is already in use. Stop the process using it or set PORT to a different port.
 echo $LASTEXITCODE
@@ -192,11 +192,24 @@ echo $LASTEXITCODE
 
 That line goes to stderr and replaces an uncaught exception: no stack trace is printed, nothing is served, and the process exits `1`.
 
+**A handler that throws** answers `500` with the body `Internal Server Error`; the error detail stays on stderr as `Unexpected error: <message>` followed by the stack, and the server keeps serving — no message, stack or path appears in a response.
+
+**Other bind and shutdown failures** go to stderr and exit `1`, exactly as the bind conflict above does:
+
+```text
+Cannot bind to port <port> (<code>). Choose a different port with PORT.
+Shutdown error: <message>
+```
+
+The first of the two replaces the in-use message when a bind fails with any other code, `EACCES` for example; the second is printed when the listener cannot close during shutdown. Both are the line shapes the server prints, with the values it observed filled in.
+
+**HEAD**: a `HEAD /hello` request receives `404 Not Found` with `Content-Type: text/plain` and no body on the wire — the method is part of the route, so no handler matches, and the runtime omits `Content-Length` because it sends no body bytes.
+
 ## Shutdown
 
 Press CTRL+C in the terminal running the server. It receives SIGINT, prints `Shutting down server` once, stops accepting connections, closes the connections it has open, releases the port, and exits with status `0`:
 
-```bash
+```powershell
 node server.js
 Server listening on port 3000
 2026-12-03T13:16:39.906Z GET /hello
@@ -207,9 +220,11 @@ echo $LASTEXITCODE
 
 A request still in flight at that moment is cut rather than drained, which is what keeps the exit immediate instead of waiting on a client that may never close. SIGINT is the only signal handled, and configuration, bind and shutdown failures are the only paths that exit `1`.
 
+That `$LASTEXITCODE` is the server process's own status, from `node server.js`. `npm start` reports its own status for the script it wraps, so interrupting it with CTRL+C leaves the shell at `1` even though the server shut down exactly as described; start the server directly when you want to observe the server's own exit code.
+
 Some Windows console hosts do not echo a `^C` marker when the foreground process handles the interrupt; the `Shutting down server` line is what confirms the signal arrived. To check the port was released:
 
-```bash
+```powershell
 Get-NetTCPConnection -State Listen -LocalPort 3000 -ErrorAction SilentlyContinue
 ```
 
@@ -217,9 +232,9 @@ It prints nothing once the server has stopped.
 
 ## Verification
 
-The project ships a dependency-free verification script that starts the server, drives real HTTP requests against it, checks the exit codes above and interrupts it.
+The project ships a dependency-free verification script that starts the server, drives real HTTP requests against it, checks the configuration and bind exit codes above, and interrupts it — on Windows the interrupted child cannot report its own exit code, which is why the graceful shutdown status is covered by the interactive CTRL+C check above, not here.
 
-```bash
+```powershell
 node test/server.test.js
 PASS startup-default-port
   printed "Server listening on port 3000" once, stderr empty, still listening
@@ -235,7 +250,7 @@ PASS request-log-format
 14 of 14 gates passed
 ```
 
-`npm test` runs the same script through `scripts.test`. It prints one `PASS` or `FAIL` line per gate, follows it with a note describing what it observed, ends with the count, and exits non-zero if any gate failed. It needs no framework, no install and no configuration, and it asserts the server's external behaviour only — it never imports the application's internals.
+`npm test` runs the same script through `scripts.test`. It prints one `PASS` or `FAIL` line per gate: a passing gate is followed by an indented note describing what it observed, while a failing gate carries its reason on the same line, as `FAIL <gate id>: <reason>`. It ends with the count and exits non-zero if any gate failed. It needs no framework, no install and no configuration, and it asserts the server's external behaviour only — it never imports the application's internals.
 
 | Gate | What it asserts |
 |---|---|
@@ -275,13 +290,13 @@ The port each gate that needs a working server uses is derived at runtime from a
 
 Measurement depends on the machine, so treat these as properties of the design rather than guarantees. Elapsed time for a single request, including client start-up and therefore indicative only:
 
-```bash
+```powershell
 curl.exe -s -o NUL -w '%{time_total}\n' http://localhost:3000/hello
 ```
 
 Resident memory before and after a burst of requests, replacing `<pid>` with the server's process id:
 
-```bash
+```powershell
 (Get-Process -Id <pid>).WorkingSet64
 ```
 

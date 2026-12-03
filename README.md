@@ -237,39 +237,43 @@ The project ships a dependency-free verification script that starts the server, 
 ```powershell
 node test/server.test.js
 PASS startup-default-port
-  printed "Server listening on port 3000" once, stderr empty, still listening
+  PORT unset: printed "Server listening on port 3000" once, stderr empty, still listening, and GET /hello on port 3000 answered 200 "Hello world"
+  PORT empty: printed "Server listening on port 3000" once, stderr empty, still listening, and GET /hello on port 3000 answered 200 "Hello world"
+  PORT whitespace-only: printed "Server listening on port 3000" once, stderr empty, still listening, and GET /hello on port 3000 answered 200 "Hello world"
 PASS get-hello-200-body
   200, Content-Type text/plain, Content-Length 11, body "Hello world"
 PASS unknown-route-404
-  404, Content-Type text/plain, body "Not Found"
+  404, Content-Type text/plain, body "Not Found" for /invalid, /hello/, /Hello, /helloworld
 PASS post-hello-404
   POST /hello answered 404 "Not Found", not 405
 PASS request-log-format
-  three lines, in order: GET /hello | GET /invalid | POST /hello
-... one PASS or FAIL line per remaining gate ...
-14 of 14 gates passed
+  three lines, in order: GET /hello | GET /invalid | POST /hello, timestamps inside the request window (the query string in the first request was neither matched nor logged)
+SKIP sigint-clean-exit: the graceful path (exit code 0 plus the shutdown line) is not observable on win32: a programmatic SIGINT force-terminates the child instead of being delivered, so the gate asserted the observable teardown and port release instead, and the graceful path is the interactive CTRL+C check the README documents
+... one PASS, FAIL or SKIP line per remaining gate ...
+13 of 14 gates passed, 1 skipped
+skipped gates: sigint-clean-exit
 ```
 
-`npm test` runs the same script through `scripts.test`. It prints one `PASS` or `FAIL` line per gate: a passing gate is followed by an indented note describing what it observed, while a failing gate carries its reason on the same line, as `FAIL <gate id>: <reason>`. It ends with the count and exits non-zero if any gate failed. It needs no framework, no install and no configuration, and it asserts the server's external behaviour only — it never imports the application's internals.
+`npm test` runs the same script through `scripts.test`. It prints one `PASS`, `SKIP` or `FAIL` line per gate: a passing gate is followed by an indented note describing what it observed, a skipped one names on its own line why it could not observe what it would have to, and a failing gate carries its reason on that line, as `FAIL <gate id>: <reason>`. It ends with the count and exits non-zero only if a gate failed. A gate reports `SKIP` when the platform cannot deliver what it would have to observe: on Windows a programmatic SIGINT force-terminates the server, so `sigint-clean-exit` skips the graceful exit code and shutdown line there and asserts the teardown and port release it can see, leaving the graceful path to the interactive CTRL+C check above. A green run therefore never claims coverage it does not have. It needs no framework, no install and no configuration, and it asserts the server's external behaviour only — it never imports the application's internals.
 
 | Gate | What it asserts |
 |---|---|
-| `startup-default-port` | With `PORT` absent, the server binds 3000, prints the startup line once and leaves stderr empty |
+| `startup-default-port` | With `PORT` absent, empty or whitespace-only, the server binds 3000, prints the startup line once, leaves stderr empty and answers `GET /hello` on port 3000 |
 | `get-hello-200-body` | `GET /hello` answers 200, `text/plain`, `Content-Length: 11`, body `Hello world` |
-| `unknown-route-404` | An unknown path answers 404 with `Not Found` |
+| `unknown-route-404` | An unrelated path, a trailing slash, a different case and a longer prefix-sharing path each answer 404 with `Not Found` |
 | `post-hello-404` | `POST /hello` answers 404, not 405 |
-| `request-log-format` | Three requests produce three log lines, in order, in the documented format |
-| `sigint-clean-exit` | Interrupting the server ends it instead of leaving it holding the port |
+| `request-log-format` | A query string is neither matched nor logged, three requests produce three log lines in order, and every logged timestamp falls inside the window the requests were issued in |
+| `sigint-clean-exit` | Interrupting the server ends it and releases the port; where the platform delivers SIGINT it also asserts exit code 0 and the shutdown line once, and on Windows it reports `SKIP` for that graceful half |
 | `latency-under-10ms` | The median `/hello` round trip stays under 10 ms over 200 samples |
 | `concurrent-requests` | 20 concurrent requests are all answered 200 within one second |
-| `sustained-requests` | 1000 sequential requests are all answered 200 |
-| `port-override` | A configured `PORT` is the port bound, and the startup line names it |
-| `invalid-port-exit-1` | `abc` and `3000.5` exit 1 with the configuration message and no startup line |
-| `privileged-port-refused` | `80` and `1023` are refused before listening, with no bind attempt |
+| `sustained-requests` | 1000 sequential requests on one reused connection, then 50 each on its own connection, are all answered 200 |
+| `port-override` | A configured `PORT` is the port bound, the startup line names it, and nothing listens on the default 3000 while it runs |
+| `invalid-port-exit-1` | `abc`, `3000.5`, `65536`, `0`, `-1`, `3e3`, `0x10` and `3000abc` exit 1 with exactly one configuration message line and no startup line, while `65535` is accepted |
+| `privileged-port-refused` | `80` and `1023` are refused before listening, with no bind attempt and no stack trace |
 | `eaddrinuse-exit-1` | A port conflict exits 1 with the actionable message and no stack trace |
 | `manifest-fields` | `package.json` carries the required metadata and no dependency sections |
 
-The port each gate that needs a working server uses is derived at runtime from a probe, not guessed; `startup-default-port` binds the default 3000 by design, and the invalid and privileged port gates never bind at all. On Windows a signal cannot be delivered to a child process, so `sigint-clean-exit` reports that platform limitation and asserts the teardown it can observe; there the graceful path is the interactive CTRL+C check in the previous section, which prints `Shutting down server` once and exits `0`.
+The port each gate that needs a working server uses is derived at runtime from a probe, not guessed; `startup-default-port` binds the default 3000 by design, and the rejected values of the invalid and privileged port gates bind nothing at all, although the invalid-port gate also tries the accepted upper bound 65535 when it is free. On Windows a signal cannot be delivered to a child process, so `sigint-clean-exit` prints a `SKIP` line naming that limitation, asserts the teardown and port release it can observe, and is counted as skipped rather than passed, while the run still exits `0`; there the graceful path is the interactive CTRL+C check in the previous section, which prints `Shutting down server` once and exits `0`.
 
 ## Project structure
 

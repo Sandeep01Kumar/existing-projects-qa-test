@@ -4,7 +4,31 @@ const routes = new Map([['GET /hello', handleHello]]);
 
 const openSockets = new Set();
 
-let shuttingDown = false;
+/**
+ * Resolves the single configuration value the server exposes.
+ *
+ * @param {string|null|undefined} rawValue The raw PORT value, as read from process.env.PORT.
+ * @returns {number} The validated port, or 3000 when the value is unset or blank.
+ * @throws {ConfigError} When the value is not a digit-only integer within 1024-65535.
+ */
+function resolvePort(rawValue) {
+  const received = rawValue === undefined || rawValue === null ? '' : String(rawValue);
+  const trimmed = received.trim();
+
+  if (trimmed === '') {
+    return 3000;
+  }
+
+  const port = /^[0-9]+$/.test(trimmed) ? Number(trimmed) : NaN;
+
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    throw new ConfigError(
+      `Invalid PORT value "${received}": expected an integer between 1024 and 65535.`
+    );
+  }
+
+  return port;
+}
 
 /**
  * Reports a rejected PORT value so main() can print the actionable message and
@@ -18,31 +42,6 @@ class ConfigError extends Error {
     super(message);
     this.name = 'ConfigError';
   }
-}
-
-/**
- * Resolves the single configuration value the server exposes.
- *
- * @param {string|null|undefined} rawValue The raw PORT value, as read from process.env.PORT.
- * @returns {number} The validated port, or 3000 when the value is unset or blank.
- * @throws {ConfigError} When the value is not a digit-only integer within 1024-65535.
- */
-function resolvePort(rawValue) {
-  const trimmed = rawValue === undefined || rawValue === null ? '' : String(rawValue).trim();
-
-  if (trimmed === '') {
-    return 3000;
-  }
-
-  const port = /^[0-9]+$/.test(trimmed) ? Number(trimmed) : NaN;
-
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-    throw new ConfigError(
-      `Invalid PORT value "${trimmed}": expected an integer between 1024 and 65535.`
-    );
-  }
-
-  return port;
 }
 
 /**
@@ -115,8 +114,10 @@ function handleRequest(req, res) {
 
     sendPlainText(res, 404, 'Not Found');
   } catch (error) {
-    console.error(`Unexpected error: ${error.message}`);
-    console.error(error.stack);
+    const detail = error instanceof Error ? error : new Error(String(error));
+
+    console.error(`Unexpected error: ${detail.message}`);
+    console.error(detail.stack);
 
     if (res.headersSent) {
       res.destroy();
@@ -128,14 +129,50 @@ function handleRequest(req, res) {
 }
 
 /**
- * Builds the HTTP server: the request listener, socket tracking for shutdown,
- * and the bind-failure reporter.
+ * Builds the HTTP server: the request listener, the answer to requests Node
+ * diverts away from that listener, socket tracking for shutdown, and the
+ * bind-failure reporter.
  *
  * @param {number} port The port the server is expected to bind, named in bind-failure messages.
  * @returns {http.Server} The configured server, not yet listening.
  */
 function createAppServer(port) {
   const server = http.createServer(handleRequest);
+
+  /**
+   * Answers a request Node diverts to the server's 'connect' or 'upgrade' event,
+   * which is where a CONNECT method and a request asking to switch protocols go:
+   * neither reaches the request listener, and with no listener for them the runtime
+   * closes the connection instead of answering. Logging first keeps the
+   * one-line-per-request contract for these requests too, and the 404 is then framed
+   * by hand, because these events hand over a socket rather than a response object
+   * and no response here sets a Content-Length, so "Connection: close" delimits the
+   * body instead.
+   *
+   * @param {http.IncomingMessage} req The diverted request; only its method and url are read.
+   * @param {net.Socket} socket The connection to answer and close.
+   * @returns {void}
+   */
+  const answerDivertedRequest = (req, socket) => {
+    socket.on('error', () => {
+      socket.destroy();
+    });
+
+    logRequest(req.method, getPathname(req.url));
+
+    const response = [
+      'HTTP/1.1 404 Not Found',
+      'Content-Type: text/plain',
+      'Connection: close',
+      '',
+      'Not Found',
+    ].join('\r\n');
+
+    socket.end(response);
+  };
+
+  server.on('connect', answerDivertedRequest);
+  server.on('upgrade', answerDivertedRequest);
 
   // An idle keep-alive socket holds server.close() open, and the helpers that
   // close such sockets postdate the Node 18.0.0 floor, so every socket is tracked
@@ -150,50 +187,22 @@ function createAppServer(port) {
 
   server.on('error', (error) => {
     if (error.code === 'EADDRINUSE') {
-      console.error(
-        `Port ${port} is already in use. Stop the process using it or set PORT to a different port.`
+      process.stderr.write(
+        `Port ${port} is already in use.` +
+          ' Stop the process using it or set PORT to a different port.\n',
+        () => process.exit(1)
       );
-      process.exit(1);
       return;
     }
 
     const reason = error.code === undefined ? error.message : error.code;
-    console.error(`Cannot bind to port ${port} (${reason}). Choose a different port with PORT.`);
-    process.exit(1);
+    process.stderr.write(
+      `Cannot bind to port ${port} (${reason}). Choose a different port with PORT.\n`,
+      () => process.exit(1)
+    );
   });
 
   return server;
-}
-
-/**
- * Stops accepting connections, closes every open socket and exits the process.
- *
- * @param {http.Server} server The server to close.
- * @returns {void}
- */
-function shutdown(server) {
-  // A second CTRL+C while teardown runs must not repeat the log line or re-run close().
-  if (shuttingDown) {
-    return;
-  }
-
-  shuttingDown = true;
-
-  console.log('Shutting down server');
-
-  server.close((error) => {
-    if (error) {
-      console.error(`Shutdown error: ${error.message}`);
-      process.exit(1);
-      return;
-    }
-
-    process.exit(0);
-  });
-
-  for (const socket of openSockets) {
-    socket.destroy();
-  }
 }
 
 /**
@@ -207,20 +216,57 @@ function main() {
   try {
     port = resolvePort(process.env.PORT);
   } catch (error) {
-    console.error(error.message);
-    process.exit(1);
+    if (error instanceof ConfigError) {
+      console.error(error.message);
+    } else {
+      console.error(error instanceof Error ? error.stack : String(error));
+    }
+
+    process.exitCode = 1;
     return;
   }
 
   const server = createAppServer(port);
 
+  // A second CTRL+C while teardown runs must not repeat the log line or re-run close().
+  let shuttingDown = false;
+
   process.on('SIGINT', () => {
+    if (shuttingDown) {
+      return;
+    }
+
+    shuttingDown = true;
+
     shutdown(server);
   });
 
   server.listen(port, () => {
     console.log(`Server listening on port ${server.address().port}`);
   });
+}
+
+/**
+ * Stops accepting connections, closes every open socket and exits the process.
+ *
+ * @param {http.Server} server The server to close.
+ * @returns {void}
+ */
+function shutdown(server) {
+  console.log('Shutting down server');
+
+  server.close((error) => {
+    if (error) {
+      process.stderr.write(`Shutdown error: ${error.message}\n`, () => process.exit(1));
+      return;
+    }
+
+    process.exit(0);
+  });
+
+  for (const socket of openSockets) {
+    socket.destroy();
+  }
 }
 
 main();

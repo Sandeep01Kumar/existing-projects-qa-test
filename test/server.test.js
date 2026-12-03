@@ -105,8 +105,9 @@ function startupLine(port) {
  * @returns {string} The exact stderr line.
  */
 function invalidPortMessage(value) {
-  const trimmed = String(value).trim();
-  return `Invalid PORT value "${trimmed}": expected an integer between 1024 and 65535.`;
+  // The server quotes the value exactly as it received it, padding included, so the
+  // expected line is rendered from the raw value rather than from a trimmed copy.
+  return `Invalid PORT value "${String(value)}": expected an integer between 1024 and 65535.`;
 }
 
 /**

@@ -18,6 +18,10 @@ const HELLO_BODY = 'Hello world';
 const NOT_FOUND_BODY = 'Not Found';
 const PLAIN_TEXT = 'text/plain';
 const DEFAULT_PORT = 3000;
+// The target the default-port absence probe sends: unique to that probe, so the request is
+// identifiable in the server's own request log and an answer on the default port can be
+// attributed to the server under test rather than to whoever else holds it.
+const DEFAULT_PORT_PROBE_PATH = '/port-override-default-port-probe';
 // The highest port the accepted range allows: the invalid-port gate observes that it is accepted.
 const MAX_PORT = 65535;
 // Field 2 is any HTTP token, not only an upper-case word: the contract is the method exactly
@@ -31,6 +35,9 @@ const STOP_TIMEOUT_MS = 5000;
 const REQUEST_TIMEOUT_MS = 5000;
 const PROBE_TIMEOUT_MS = 5000;
 const OUTPUT_POLL_INTERVAL_MS = 20;
+// The request log line for a probe is written before the response, so this wait exists only for
+// the latency of the child's stdout pipe and never for the request itself.
+const ATTRIBUTION_TIMEOUT_MS = 2000;
 const DEFAULT_PORT_ATTEMPTS = 3;
 const FREE_PORT_ATTEMPTS = 2;
 
@@ -361,7 +368,7 @@ function probeFreePort() {
  *
  * A bind rather than a connection: a port another process holds answers EADDRINUSE here,
  * while a port nobody is listening on is reported free. A gate uses it only to decide whether
- * an absence-of-listener observation can be attempted on this host at all.
+ * a specific port can be tried on this host at all.
  *
  * @param {number} port The port to test.
  * @returns {Promise<boolean>} True when the probe bound the port and released it again.
@@ -402,27 +409,6 @@ function probePortFree(port) {
       });
     });
   });
-}
-
-/**
- * Reports whether a port is free, retried because a holder may be releasing it as a gate starts.
- *
- * @param {number} port The port to test.
- * @param {number} attempts How many probes to make, with a short gap between them.
- * @returns {Promise<boolean>} True when one of the probes bound the port.
- */
-async function probePortFreeWithRetries(port, attempts) {
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    if (await probePortFree(port)) {
-      return true;
-    }
-
-    if (attempt < attempts) {
-      await sleep(200);
-    }
-  }
-
-  return false;
 }
 
 /**
@@ -780,14 +766,19 @@ async function assertPortReleased(port) {
  *
  * A refused or reset connection is the proof of silence; a response is the failure this exists
  * to catch, and any other failure means the silence could not be established, not that it holds.
+ * A response alone says nothing about which process gave it, so the request carries a target
+ * unique to the probe: a server that received it has that target in its own request log, and
+ * that line is what attributes the answer.
  *
  * @param {number} port The port that must not answer.
+ * @param {string} path The request target, chosen so the request is identifiable in the
+ *   server's own request log.
  * @returns {Promise<void>} Resolves when the connection is refused.
  * @throws {Error} When the port answers, or when its silence could not be established.
  */
-async function assertNothingListening(port) {
+async function assertNothingListening(port, path) {
   try {
-    await request(port, { path: '/hello' });
+    await request(port, { path });
   } catch (error) {
     if (error.code === 'ECONNREFUSED' || error.code === 'ECONNRESET') {
       return;
@@ -801,6 +792,80 @@ async function assertNothingListening(port) {
   throw new Error(
     `port ${port} answered a request although the server was configured for another port`
   );
+}
+
+/**
+ * Reports whether the server under test logged a request to a path.
+ *
+ * An answer on a port the server was not configured for says nothing about which process gave
+ * it; a request the server logged does, because the server writes its log line before it routes
+ * and a request it never received leaves no line. The wait is bounded because the response
+ * follows the log line: it covers the child's stdout pipe, not the request.
+ *
+ * @param {object} handle The server handle.
+ * @param {string} path The request target the probe sent.
+ * @returns {Promise<boolean>} True when the line appeared, false when it did not.
+ * @throws {Error} When the server ended while the log line was awaited.
+ */
+async function loggedRequestTo(handle, path) {
+  try {
+    await handle.waitForOutput(
+      (stdout) => logLines(stdout).some((line) => line.endsWith(' ' + path)),
+      ATTRIBUTION_TIMEOUT_MS
+    );
+  } catch (error) {
+    // A server that died during the observation is its own failure rather than an
+    // unobservable port, so its end is reported instead of being retried as contention.
+    if (handle.exit !== null) {
+      throw error;
+    }
+
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Observes that nothing listens on the default port while the server runs on another one.
+ *
+ * Port 3000 is shared with every other checkout on this host, so a process that takes it
+ * between the attempts would otherwise be indistinguishable from a server that also bound it.
+ * Each answer is therefore attributed through the server's own request log: an answer the
+ * server logged is its own and stays the failure it is, while an answer it did not log came
+ * from another process and the same absence is observed again.
+ *
+ * @param {object} handle The running server, spawned with a port other than the default.
+ * @returns {Promise<string>} The note line for the gate's third observation.
+ * @throws {Error} When the server itself answered on the default port, or ended meanwhile.
+ */
+async function observeDefaultPortSilence(handle) {
+  let lastReason = null;
+
+  for (let attempt = 1; attempt <= DEFAULT_PORT_ATTEMPTS; attempt += 1) {
+    try {
+      await assertNothingListening(DEFAULT_PORT, DEFAULT_PORT_PROBE_PATH);
+
+      return `nothing listens on port ${DEFAULT_PORT}`;
+    } catch (error) {
+      if (await loggedRequestTo(handle, DEFAULT_PORT_PROBE_PATH)) {
+        throw error;
+      }
+
+      lastReason = oneLine(error.message);
+    }
+
+    if (attempt < DEFAULT_PORT_ATTEMPTS) {
+      await sleep(200);
+    }
+  }
+
+  // What the script observed, not what it guessed: nothing here knows which process holds the
+  // port, so the holder is named as unidentifiable rather than charged to the server.
+  return `the "nothing listens on ${DEFAULT_PORT}" half could not be observed on this host: ` +
+    `${lastReason} on each of ${DEFAULT_PORT_ATTEMPTS} attempts, none of which the server under ` +
+    'test logged, so another process on this shared host may hold the port - which one is not ' +
+    'identifiable from here';
 }
 
 /**
@@ -1354,15 +1419,15 @@ async function gateSustainedRequests() {
  * Hello world on that port, and nothing listens on the default port - and a bind conflict
  * on the probed port is retried once on a newly probed one.
  *
- * The default port is probed before the server starts, so the third observation is attempted
- * only where it means something: a process already holding 3000 would be indistinguishable
- * there from a server that also bound it, so that half is reported as unobservable on this
- * host rather than passing silently or failing for an unrelated holder.
+ * The third observation is attributed rather than assumed. The probe carries a request target
+ * unique to it, so an answer on 3000 is evidence about the server under test only when the
+ * server logged that request: an answer from another checkout's process on this shared host is
+ * retried and, if it persists, named as an unobservable half rather than charged to the server,
+ * while a server that really binds 3000 logs the request and fails here deterministically.
  *
  * @returns {Promise<string>} A note describing the startup line, the response and the default port.
  */
 async function gatePortOverride() {
-  const defaultPortFree = await probePortFreeWithRetries(DEFAULT_PORT, DEFAULT_PORT_ATTEMPTS);
   const { handle, port } = await startServerOnFreePort();
 
   try {
@@ -1382,17 +1447,9 @@ async function gatePortOverride() {
     assert.strictEqual(response.body, HELLO_BODY, `body was ${JSON.stringify(response.body)}`);
 
     // The absence of a default-port startup line does not exclude a server that binds 3000 as
-    // well, so the port itself is contacted while the server runs on the configured one.
-    let defaultPortObservation;
-
-    if (defaultPortFree) {
-      await assertNothingListening(DEFAULT_PORT);
-      defaultPortObservation = `nothing listens on port ${DEFAULT_PORT}`;
-    } else {
-      defaultPortObservation =
-        `the "nothing listens on ${DEFAULT_PORT}" half could not be observed on this host: ` +
-        `port ${DEFAULT_PORT} was in use before this gate started`;
-    }
+    // well, so the port itself is contacted while the server runs on the configured one, and the
+    // answer is attributed through the server's own request log.
+    const defaultPortObservation = await observeDefaultPortSilence(handle);
 
     return `"${startupLine(port)}" once and no startup line for ${DEFAULT_PORT}, stderr ` +
       `empty, GET /hello answered 200 on port ${port}, and ${defaultPortObservation}`;

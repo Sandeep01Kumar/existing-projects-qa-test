@@ -144,17 +144,38 @@ function startupLine(port) {
 }
 
 /**
+ * Renders a PORT value the way the server quotes it on stderr.
+ *
+ * Every printable character is kept exactly as it was exported, with no trimming and no
+ * requoting, so a server that printed a normalised copy would fail here rather than have this
+ * helper reproduce its departure. Control characters are the one exception: the operator is
+ * promised one plain-text line, so each C0 or C1 character is rendered as an \xNN escape,
+ * which is what the server prints too.
+ *
+ * @param {number|string} value The raw PORT value as exported.
+ * @returns {string} The value as the server quotes it.
+ */
+function quotedPortValue(value) {
+  return String(value).replace(
+    /[\u0000-\u001F\u007F-\u009F]/g,
+    (character) => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`
+  );
+}
+
+/**
  * Renders the message the server prints for a rejected PORT value.
  *
- * The value is serialised exactly as it was exported, with no normalisation: the contract
- * quotes the raw PORT string as received, so a server that printed a trimmed copy would have
- * to fail here rather than have this helper reproduce its departure.
+ * The value is quoted exactly as it was exported, padding included, with only the control
+ * characters escaped, so the comparison is against the line an operator reads.
  *
  * @param {number|string} value The raw PORT value as exported.
  * @returns {string} The exact stderr line.
  */
 function invalidPortMessage(value) {
-  return `Invalid PORT value "${String(value)}": expected an integer between 1024 and 65535.`;
+  return (
+    `Invalid PORT value "${quotedPortValue(value)}": ` +
+    'expected an integer between 1024 and 65535.'
+  );
 }
 
 /**
@@ -1393,6 +1414,12 @@ async function gatePortOverride() {
  * duplicated line fails here, and a stack frame in stderr fails it too: a rejected
  * configuration value is one actionable message, never an uncaught exception.
  *
+ * Values carrying control characters are asserted byte for byte as well. A line feed or a
+ * carriage return and line feed would otherwise split the message over two stderr lines, and
+ * the second could pass for a request-log record, while an escape byte would drive the
+ * operator's terminal. The value is still quoted as exported, with only those characters
+ * rendered as \xNN escapes, so a rejected PORT stays one plain-text line.
+ *
  * @returns {Promise<string>} A note listing the rejected values.
  */
 async function gateInvalidPortExit1() {
@@ -1427,11 +1454,48 @@ async function gateInvalidPortExit1() {
     }
   }
 
+  const controlValues = [
+    '2010x\nFAKE LINE',
+    '2010x\r\n2026-12-03T00:00:00.000Z GET /admin',
+    '\u001b[31m2010x\u001b[0m',
+  ];
+
+  for (const value of controlValues) {
+    const handle = spawnServer({ port: value });
+    const label = `PORT=${JSON.stringify(value)}`;
+
+    try {
+      const exit = await handle.waitForExit(EXIT_TIMEOUT_MS);
+
+      assert.strictEqual(exit.code, 1, `${label} exited with ${describeExit(exit)}`);
+      assert.strictEqual(
+        handle.stderr,
+        `${invalidPortMessage(value)}\n`,
+        `${label} printed ${JSON.stringify(handle.stderr)}`
+      );
+
+      // The message's own terminator is the only control byte it may carry.
+      assert.ok(
+        !/[\u0000-\u001f\u007f-\u009f]/.test(handle.stderr.slice(0, -1)),
+        `${label} printed a raw control character: ${JSON.stringify(handle.stderr)}`
+      );
+      assert.ok(
+        !handle.stdout.includes(STARTUP_PREFIX),
+        `${label} printed a startup line: ${JSON.stringify(handle.stdout)}`
+      );
+    } finally {
+      await handle.stop();
+    }
+  }
+
   const quoted = values.map((value) => `"${value}"`).join(', ');
+  const escaped = controlValues.map((value) => `"${quotedPortValue(value)}"`).join(', ');
   const rejected = `rejected ${quoted} with exit 1, exactly one configuration message line, ` +
     'no stack trace and no startup line';
+  const escapedNote = `rejected ${escaped} the same way with the control characters escaped ` +
+    'as \\xNN, so stderr stays one plain-text line';
 
-  return `${rejected}; ${await observeHighestPort()}`;
+  return `${rejected}; ${escapedNote}; ${await observeHighestPort()}`;
 }
 
 /**

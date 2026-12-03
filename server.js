@@ -22,8 +22,13 @@ function resolvePort(rawValue) {
   const port = /^[0-9]+$/.test(trimmed) ? Number(trimmed) : NaN;
 
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    const rendered = received.replace(
+      /[\u0000-\u001F\u007F-\u009F]/g,
+      (character) => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`
+    );
+
     throw new ConfigError(
-      `Invalid PORT value "${received}": expected an integer between 1024 and 65535.`
+      `Invalid PORT value "${rendered}": expected an integer between 1024 and 65535.`
     );
   }
 
@@ -31,8 +36,8 @@ function resolvePort(rawValue) {
 }
 
 /**
- * Reports a rejected PORT value so main() can print the actionable message and
- * exit 1 instead of treating it as an unexpected runtime fault.
+ * Marks a rejected PORT value so main() can print the actionable message and exit 1
+ * instead of treating it as an unexpected runtime fault.
  */
 class ConfigError extends Error {
   /**
@@ -55,10 +60,11 @@ function getPathname(rawUrl) {
 }
 
 /**
- * Writes one request line to stdout, before the request is routed.
+ * Writes one request line to stdout before the request is answered, and before the
+ * route lookup in handleRequest.
  *
  * @param {string} method The HTTP method as reported by req.method.
- * @param {string} pathname The pathname the request will be routed on.
+ * @param {string} pathname The pathname derived from the request target.
  * @returns {void}
  */
 function logRequest(method, pathname) {
@@ -66,8 +72,10 @@ function logRequest(method, pathname) {
 }
 
 /**
- * Writes a plain-text response. This is the only place a response is written,
- * which is what keeps any request path from writing twice.
+ * Writes a plain-text response through a ServerResponse. Every response handleRequest
+ * produces goes through here exactly once, which is what keeps a request path from
+ * writing twice; the diverted-request answer frames its own response instead, because
+ * the 'connect' and 'upgrade' events hand over a bare socket rather than a response.
  *
  * @param {http.ServerResponse} res The response to write.
  * @param {number} statusCode The HTTP status code to send.
@@ -92,8 +100,9 @@ function handleHello(req, res) {
 }
 
 /**
- * Runs the request pipeline: derive the pathname, log the request, then route
- * it to a handler, answer 404, or answer a generic 500 when something throws.
+ * Runs the request pipeline: derive the pathname, log the request, then route it to a
+ * handler, answer 404, or answer a generic 500 when something throws and the headers are
+ * still unsent (the socket is destroyed otherwise).
  *
  * @param {http.IncomingMessage} req The incoming request.
  * @param {http.ServerResponse} res The response to write.
@@ -140,17 +149,13 @@ function createAppServer(port) {
   const server = http.createServer(handleRequest);
 
   /**
-   * Answers a request Node diverts to the server's 'connect' or 'upgrade' event,
-   * which is where a CONNECT method and a request asking to switch protocols go:
-   * neither reaches the request listener, and with no listener for them the runtime
-   * closes the connection instead of answering. Logging first keeps the
-   * one-line-per-request contract for these requests too, and the 404 is then framed
-   * by hand, because these events hand over a socket rather than a response object
-   * and no response here sets a Content-Length, so "Connection: close" delimits the
-   * body instead.
+   * Answers a CONNECT or protocol-upgrade request, which Node diverts from the request
+   * listener: without a listener it would close the socket unanswered. It is logged like
+   * every other request, its 404 is framed by hand because no Content-Length is set, so
+   * "Connection: close" delimits the body, and the socket is destroyed if it stays idle.
    *
    * @param {http.IncomingMessage} req The diverted request; only its method and url are read.
-   * @param {net.Socket} socket The connection to answer and close.
+   * @param {import('net').Socket} socket The connection to answer and close.
    * @returns {void}
    */
   const answerDivertedRequest = (req, socket) => {
@@ -158,17 +163,30 @@ function createAppServer(port) {
       socket.destroy();
     });
 
-    logRequest(req.method, getPathname(req.url));
+    try {
+      logRequest(req.method, getPathname(req.url));
 
-    const response = [
-      'HTTP/1.1 404 Not Found',
-      'Content-Type: text/plain',
-      'Connection: close',
-      '',
-      'Not Found',
-    ].join('\r\n');
+      socket.setTimeout(5000, () => {
+        socket.destroy();
+      });
 
-    socket.end(response);
+      const response = [
+        'HTTP/1.1 404 Not Found',
+        'Content-Type: text/plain',
+        'Connection: close',
+        '',
+        'Not Found',
+      ].join('\r\n');
+
+      socket.end(response);
+    } catch (error) {
+      const detail = error instanceof Error ? error : new Error(String(error));
+
+      console.error(`Unexpected error: ${detail.message}`);
+      console.error(detail.stack);
+
+      socket.destroy();
+    }
   };
 
   server.on('connect', answerDivertedRequest);
@@ -241,7 +259,7 @@ function main() {
     shutdown(server);
   });
 
-  server.listen(port, () => {
+  server.listen(port, '127.0.0.1', () => {
     console.log(`Server listening on port ${server.address().port}`);
   });
 }

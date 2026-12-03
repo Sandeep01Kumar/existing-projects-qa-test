@@ -59,6 +59,8 @@ Server listening on port 3000
 
 `npm start` does exactly what `node server.js` does: it runs the command in `scripts.start` in `package.json`, which is `node server.js`. The process stays in the foreground and serves requests until you interrupt it, and the startup line names the port it actually bound — 3000 unless you set `PORT`.
 
+The listener binds the IPv4 loopback address `127.0.0.1`, so the server is reachable as `localhost` or `127.0.0.1` on this machine and not from another machine, and an IPv6-only client that connects to `::1` is not served.
+
 ## Configuration: `PORT`
 
 `PORT` is the only configuration input, and it is read once at startup.
@@ -70,7 +72,7 @@ Server listening on port 3000
 | Accepted | A whole number from `1024` to `65535`, written as digits only; surrounding whitespace is trimmed |
 | Rejected | Anything else: other text, decimals, exponents, hex numbers, and values outside the range |
 
-A rejected value writes one line to stderr, exits with status `1`, and binds nothing — the server never starts, so no port is taken and no startup line is printed.
+A rejected value writes one line to stderr, exits with status `1`, and binds nothing — the server never starts, so no port is taken and no startup line is printed. The value is quoted exactly as it was exported, surrounding spaces included, except that control characters are rendered as `\xNN` escapes — which is what keeps the message to that one line, since a raw line feed would split it and an escape byte would drive the terminal.
 
 Choose a different port:
 
@@ -268,7 +270,7 @@ skipped gates: sigint-clean-exit
 | `concurrent-requests` | 20 concurrent requests are all answered 200 within one second |
 | `sustained-requests` | 1000 sequential requests on one reused connection, then 50 each on its own connection, are all answered 200 |
 | `port-override` | A configured `PORT` is the port bound, the startup line names it, and nothing listens on the default 3000 while it runs |
-| `invalid-port-exit-1` | `abc`, `3000.5`, `65536`, `0`, `-1`, `3e3`, `0x10` and `3000abc` exit 1 with exactly one configuration message line and no startup line, while `65535` is accepted |
+| `invalid-port-exit-1` | `abc`, `3000.5`, `65536`, `0`, `-1`, `3e3`, `0x10` and `3000abc` exit 1 with exactly one configuration message line and no startup line, while `65535` is accepted. A value carrying a line feed, a CRLF that forges a request-log line, or a terminal escape sequence draws that same exit 1, one message line and no startup line, its control characters rendered as `\xNN` so stderr stays one plain-text line: the quoted values read `2010x\x0aFAKE LINE`, `2010x\x0d\x0a2026-12-03T00:00:00.000Z GET /admin` and `\x1b[31m2010x\x1b[0m` |
 | `privileged-port-refused` | `80` and `1023` are refused before listening, with no bind attempt and no stack trace |
 | `eaddrinuse-exit-1` | A port conflict exits 1 with the actionable message and no stack trace |
 | `manifest-fields` | `package.json` carries the required metadata and no dependency sections |

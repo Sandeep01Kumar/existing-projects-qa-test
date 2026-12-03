@@ -12,6 +12,9 @@ const STARTUP_PREFIX = 'Server listening on port ';
 const SHUTDOWN_LINE = 'Shutting down server';
 const HELLO_BODY = 'Hello world';
 const NOT_FOUND_BODY = 'Not Found';
+
+// No constant for the 500 body and no gate for it: nothing a client can send makes a handler
+// throw, so that status is unreachable from outside and a constant would be dead code.
 const PLAIN_TEXT = 'text/plain';
 const DEFAULT_PORT = 3000;
 const REQUEST_LOG_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z [A-Z]+ \/\S*$/m;

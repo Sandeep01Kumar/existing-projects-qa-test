@@ -1,25 +1,21 @@
 const http = require('http');
 const assert = require('assert');
-const { spawn, execFileSync } = require('child_process');
+const { spawn } = require('child_process');
 
-// The project root, resolved without the path module: this script may require nothing
-// beyond http, assert and child_process.
+// The project root, resolved without the path module: this script requires no module beyond
+// http, assert and child_process, and the manifest gate reads package.json as data rather
+// than loading one for it.
 const projectRoot = __dirname + '/..';
 
-// The manifest is read by a child node process rather than by this script, so the script's
-// own require surface stays at the three permitted modules. The loader is assembled from two
-// pieces because the dependency boundary check greps this file for a literal require specifier.
-const MANIFEST_SCRIPT = `JSON.stringify(${'requ' + 'ire'}("./package.json"))`;
-
-// The exact output the server is contracted to produce. Each literal lives here once, so
-// a gate compares against the same string the server prints rather than retyping it.
+// The fixed values the whole suite shares, starting with the exact output the server is
+// contracted to produce: each literal lives here once, so a gate compares against the same
+// string the server prints rather than retyping it. There is no constant for the 500 body and
+// no gate for it either - nothing a client can send makes a handler throw, so that status is
+// unreachable from outside and a constant would be dead code.
 const STARTUP_PREFIX = 'Server listening on port ';
 const SHUTDOWN_LINE = 'Shutting down server';
 const HELLO_BODY = 'Hello world';
 const NOT_FOUND_BODY = 'Not Found';
-
-// No constant for the 500 body and no gate for it: nothing a client can send makes a handler
-// throw, so that status is unreachable from outside and a constant would be dead code.
 const PLAIN_TEXT = 'text/plain';
 const DEFAULT_PORT = 3000;
 // The highest port the accepted range allows: the invalid-port gate observes that it is accepted.
@@ -37,6 +33,14 @@ const PROBE_TIMEOUT_MS = 5000;
 const OUTPUT_POLL_INTERVAL_MS = 20;
 const DEFAULT_PORT_ATTEMPTS = 3;
 const FREE_PORT_ATTEMPTS = 2;
+
+// The host variables a spawned server may inherit: the paths and the temporary directory the
+// runtime needs to start on this platform. Nothing else is passed on, so a credential or a
+// token held by the harness's own shell never reaches the application process, and PORT is
+// supplied deliberately rather than inherited.
+const CHILD_ENV_KEYS = new Set([
+  'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'COMSPEC', 'HOME'
+]);
 
 // How far outside the window in which a request was issued its logged timestamp may fall and
 // still be accepted: the child stamps the line when it writes it, a moment after the parent
@@ -150,8 +154,6 @@ function startupLine(port) {
  * @returns {string} The exact stderr line.
  */
 function invalidPortMessage(value) {
-  // The server quotes the value exactly as it received it, padding included, so the
-  // expected line is rendered from the raw value rather than from a trimmed copy.
   return `Invalid PORT value "${String(value)}": expected an integer between 1024 and 65535.`;
 }
 
@@ -277,8 +279,10 @@ function probeFreePort() {
     let timer = null;
     let settled = false;
 
-    // The one wait in this script that no callback is guaranteed to end: if neither the
-    // listen nor the close callback fires, the run would otherwise hang with no FAIL line.
+    // Both callbacks this wait installs can fail to fire - the listen callback if the bind
+    // never completes, the close callback if the socket does not close - so the timer is the
+    // only path that ends it when neither fires, and without one the run would hang with no
+    // FAIL line.
     const finish = (error, port) => {
       if (settled) {
         return;
@@ -493,11 +497,11 @@ function spawnServer(options) {
 
   const env = {};
 
-  // Windows environment names are case-insensitive, so every case variant of PORT is dropped:
-  // a stray Port or port variable would otherwise survive into the child, which reads
-  // process.env.PORT with the same case-insensitive lookup.
+  // Windows environment names are case-insensitive, so keys are compared upper-cased: a variable
+  // spelled systemRoot or Path on this host still matches the allowlist, and every other one -
+  // PORT above all, which the caller sets itself - is dropped rather than inherited.
   for (const key of Object.keys(process.env)) {
-    if (key.toUpperCase() !== 'PORT') {
+    if (CHILD_ENV_KEYS.has(key.toUpperCase())) {
       env[key] = process.env[key];
     }
   }
@@ -701,9 +705,6 @@ async function startServerOnFreePort() {
  *
  * On Windows a signal cannot be delivered to a child process: child.kill('SIGINT')
  * force-terminates it, so the server's handler never runs and no exit code is observable.
- * This is a property of the platform, not of the server - which is why the gate that
- * asserts the graceful path asserts it where the signal is delivered, and the graceful
- * path itself is documented as an interactive CTRL+C check.
  *
  * @param {object} handle The server handle.
  * @param {number} timeoutMs How long to wait for the exit.
@@ -1021,9 +1022,7 @@ async function gateRequestLogFormat() {
     // after the last, so each logged timestamp can be held to it rather than to its shape alone.
     const issuedFromMs = Date.now();
 
-    // One at a time, so the three lines are ordered by construction rather than by timing. The
-    // first carries a query string: its pathname is /hello, so a server that matched or logged
-    // the raw req.url answers 404 here or logs /hello?x=1.
+    // One at a time, so the three lines are ordered by construction rather than by timing.
     const hello = await request(port, { path: '/hello?x=1' });
 
     assert.strictEqual(hello.statusCode, 200, `GET /hello?x=1 answered ${hello.statusCode}`);
@@ -1602,10 +1601,9 @@ async function gateEaddrinuseExit1() {
 /**
  * Gate manifest-fields: the manifest carries the required metadata and no dependencies.
  *
- * The manifest is read by a child node process rather than by this script, so the script's
- * own require surface stays at the three modules the dependency boundary allows while the
- * gate still compares the raw JSON values the file holds. A read that fails names the
- * manifest's path and quotes the child's stderr, so a broken manifest fails by name here.
+ * The manifest is read by requiring it, so Node's own loader parses the JSON and the gate
+ * compares the values the file holds; requiring a repository file adds no module and no
+ * dependency to the three this script loads. A read that fails names the manifest's path.
  *
  * @returns {string} A note listing the checked fields.
  */
@@ -1614,17 +1612,9 @@ function gateManifestFields() {
   let manifest;
 
   try {
-    manifest = JSON.parse(execFileSync(process.execPath, ['-p', MANIFEST_SCRIPT], {
-      cwd: projectRoot,
-      encoding: 'utf8'
-    }));
+    manifest = require('../package.json');
   } catch (error) {
-    const hasStderr = error.stderr !== undefined && error.stderr !== null;
-    const stderr = hasStderr ? oneLine(String(error.stderr)) : '';
-    const cause = oneLine(error.message);
-    // A failed child already carries its stderr inside error.message, so quote it once.
-    const detail = stderr === '' || cause.includes(stderr) ? cause : `${cause}: ${stderr}`;
-    throw new Error(`could not read the manifest at ${manifestPath}: ${detail}`);
+    throw new Error(`could not read the manifest at ${manifestPath}: ${oneLine(error.message)}`);
   }
 
   assert.ok(manifest.scripts !== null && typeof manifest.scripts === 'object', 'scripts absent');

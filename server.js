@@ -60,6 +60,36 @@ function getPathname(rawUrl) {
 }
 
 /**
+ * Keeps an unread request body out of this process's memory and off a connection that
+ * cannot carry it. The zero-byte read marks the message as being read, which stops the
+ * runtime reading and discarding the upload on the request's behalf once the response is
+ * written; none of the body's bytes are read here. When the request has not finished
+ * arriving by then — its body is not fully received, which is also true of a small body
+ * the parser has not completed — the connection is closed rather than reused: a body left
+ * unconsumed cannot be followed by another request on the same connection, and closing
+ * stops the rest of the upload being read and sends the client a clean close instead of a
+ * reset that would cost it the response.
+ *
+ * @param {http.IncomingMessage} req The incoming request.
+ * @param {http.ServerResponse} res The response the request is answered with.
+ * @returns {void}
+ */
+function refuseUnreadBody(req, res) {
+  const { socket } = req;
+
+  req.read(0);
+
+  res.once('finish', () => {
+    if (req.complete || socket.destroyed) {
+      return;
+    }
+
+    socket.pause();
+    socket.end();
+  });
+}
+
+/**
  * Writes one request line to stdout before the request is answered, and before the
  * route lookup in handleRequest.
  *
@@ -113,6 +143,12 @@ function handleRequest(req, res) {
     const pathname = getPathname(req.url);
 
     logRequest(req.method, pathname);
+
+    // The request body is never read, so it must not be left for the runtime to read and
+    // discard: an upload nobody consumes would otherwise show up in this process's memory.
+    // This also drops a connection whose body has not been fully received when the response
+    // is done, since no further request can be parsed on it.
+    refuseUnreadBody(req, res);
 
     const handler = routes.get(`${req.method} ${pathname}`);
 

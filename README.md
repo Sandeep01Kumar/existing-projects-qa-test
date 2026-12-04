@@ -61,6 +61,8 @@ Server listening on port 3000
 
 The listener binds the IPv4 loopback address `127.0.0.1`, so the server is reachable as `localhost` or `127.0.0.1` on this machine and not from another machine, and an IPv6-only client that connects to `::1` is not served.
 
+On a machine whose `localhost` resolves to `::1` first — the Windows default — a new connection to a `localhost` URL has that IPv6 attempt refused and is retried on `127.0.0.1`. The request still succeeds, but the retry costs a fraction of a second once per new connection — about 0.2 s on the machine this was measured on, against 1-2 ms for the same request sent to `127.0.0.1` — so name `127.0.0.1` in latency-sensitive checks, or pass `-4` to `curl.exe`, which resolves `localhost` to IPv4 only and removes the retry.
+
 ## Configuration: `PORT`
 
 `PORT` is the only configuration input, and it is read once at startup.
@@ -297,8 +299,10 @@ The port each gate that needs a working server uses is derived at runtime from a
 Measurement depends on the machine, so treat these as properties of the design rather than guarantees. Elapsed time for a single request, including client start-up and therefore indicative only:
 
 ```powershell
-curl.exe -s -o NUL -w '%{time_total}\n' http://localhost:3000/hello
+curl.exe -s -o NUL -w '%{time_total}\n' http://127.0.0.1:3000/hello
 ```
+
+The same request through `http://localhost:3000/hello` also answers `Hello world`, but on a host whose `localhost` resolves to `::1` first it pays the refused IPv6 attempt described under Running the server above before it is retried on `127.0.0.1` — about 0.2 s on the machine this was measured on, against 1-2 ms for the address above. That cost belongs to the connection rather than to the request — keep-alive pays it once per connection, and the nine requests after the first on one `localhost` connection each answered in about a millisecond or less here — so what this one-liner reports is mostly connect time, not handler latency.
 
 Resident memory before and after a burst of requests, replacing `<pid>` with the server's process id:
 

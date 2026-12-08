@@ -127,7 +127,7 @@ Shutting down server on SIGINT
 Server closed
 ```
 
-Each request line is three fields separated by single spaces: an ISO-8601 timestamp in UTC from `toISOString()`, with millisecond precision and a `Z` suffix; the HTTP method as the runtime reports it, upper case for the standard methods; and the request target exactly as the client sent it. The target is logged as it arrived, so the last of the five requests, made for `/hello?name=x`, keeps its query string in the log even though routing matches the pathname component alone.
+Each request line is three fields separated by single spaces: an ISO-8601 timestamp in UTC from `toISOString()`, with millisecond precision and a `Z` suffix; the HTTP method as the runtime reports it, upper case for the standard methods; and the request target exactly as the client sent it. The target is logged as it arrived, so the last of the five requests, made for `/hello?name=x`, keeps its query string in the log even though routing matches the pathname component alone. A character that is not printable ASCII is written as an escape — `\xNN` for a byte, `\uNNNN` above that range — so a client cannot break the line or drive the terminal it is printed on.
 
 ## Shutdown
 
@@ -196,6 +196,13 @@ echo $?
 
 ```text
 Cannot bind to port 3000: address already in use. Stop the process using port 3000 or start on a different port, e.g. PORT=3001 npm start.
+1
+```
+
+A bind that fails for any reason other than the port being taken follows the same reporting path: one line on stderr, exit status `1`, no port taken, no startup line and no retry, whether the operating system refused the port with `EACCES` or the requested address is not available, which the runtime reports as `EADDRNOTAVAIL`. That line is the port, then the runtime's error code, then the runtime's own message, space separated — `Cannot start server on port <PORT>: <ERR_CODE> <error message>` — and the code appears twice because that message opens with `listen <CODE>:`. A refusal of this kind comes from the operating system rather than from anything a reader sets up, so there is no command to show alongside it: a run that hit one on `5000` printed this.
+
+```text
+Cannot start server on port 5000: EACCES listen EACCES: permission denied 0.0.0.0:5000
 1
 ```
 

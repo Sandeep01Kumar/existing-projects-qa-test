@@ -10,7 +10,6 @@ const SHUTDOWN_GRACE_MS = 1000;
 const ROUTES = [{ method: 'GET', path: '/hello', status: 200, body: 'Hello world' }];
 const NOT_FOUND = { status: 404, body: 'Not Found' };
 
-let port;
 let server;
 let shuttingDown = false;
 let forceCloseTimer = null;
@@ -42,23 +41,45 @@ function resolvePort(rawValue) {
 }
 
 /**
+ * Renders a value so it can be written to the console without altering the line it sits on.
+ *
+ * Every character outside printable ASCII is written as an escape, so a control character cannot
+ * break the line, move the cursor or start a terminal escape sequence, while the field still
+ * records exactly what was read. A byte is written `\xNN`; a character above that range, which has
+ * no byte form, is written `\uNNNN` so each escape stays unambiguous.
+ *
+ * @param {string} value The raw value to render.
+ * @returns {string} The value, with every character outside printable ASCII replaced by its escape.
+ */
+function escapeUnprintable(value) {
+  return String(value).replace(/[^\x20-\x7e]/g, (character) => {
+    const code = character.charCodeAt(0);
+
+    return code > 0xff
+      ? `\\u${code.toString(16).padStart(4, '0')}`
+      : `\\x${code.toString(16).padStart(2, '0')}`;
+  });
+}
+
+/**
  * Writes one request line to stdout before the request is answered and before it is routed.
  *
- * The target is written exactly as it arrived, query string included, because the line records
- * what the client sent while routing is what narrows it to the pathname.
+ * The target is recorded as it arrived, query string included, with any byte outside printable
+ * ASCII rendered as a `\xNN` escape so the line stays one line, because the field records what the
+ * client sent while routing is what narrows it to the pathname.
  *
- * @param {http.IncomingMessage} req The incoming request.
+ * @param {import('http').IncomingMessage} req The incoming request.
  * @returns {void}
  */
 function logRequest(req) {
-  console.log(`${new Date().toISOString()} ${req.method} ${req.url}`);
+  console.log(`${new Date().toISOString()} ${req.method} ${escapeUnprintable(req.url)}`);
 }
 
 /**
  * Writes a plain-text response. The declared length is counted in bytes rather than characters,
  * because Content-Length describes the octets on the wire.
  *
- * @param {http.ServerResponse} res The response to write.
+ * @param {import('http').ServerResponse} res The response to write.
  * @param {number} statusCode The HTTP status code to send.
  * @param {string} body The response body, sent without a trailing newline.
  * @returns {void}
@@ -75,8 +96,8 @@ function sendText(res, statusCode, body) {
  * Runs the request pipeline: log the request, derive the pathname, then answer the route that
  * matches both method and path, or the fixed not-found response.
  *
- * @param {http.IncomingMessage} req The incoming request.
- * @param {http.ServerResponse} res The response to write.
+ * @param {import('http').IncomingMessage} req The incoming request.
+ * @param {import('http').ServerResponse} res The response to write.
  * @returns {void}
  */
 function handleRequest(req, res) {
@@ -103,7 +124,7 @@ function handleRequest(req, res) {
  * The bind-conflict sentence is part of the documented contract — README.md quotes it — so an
  * operator reads a sentence rather than a stack trace.
  *
- * @param {NodeJS.ErrnoException} error The error the server reported.
+ * @param {Error} error The error the server reported.
  * @returns {void}
  */
 function onServerError(error) {
@@ -124,8 +145,9 @@ function onServerError(error) {
 }
 
 /**
- * Stops the server on SIGINT: stops accepting connections, releases the ones parked in keep-alive
- * or never used, then reports the close and leaves the process exiting with status 0.
+ * Stops the server on SIGINT: stops accepting connections, releases the sockets parked in
+ * keep-alive or never used when the runtime provides the connection-closing helpers, then reports
+ * the close and leaves the process exiting with status 0.
  *
  * A second delivery returns immediately, so the lines below are written once.
  *
@@ -140,16 +162,8 @@ function shutdown() {
 
   console.log('Shutting down server on SIGINT');
 
-  server.close((closeError) => {
+  server.close(() => {
     clearTimeout(forceCloseTimer);
-
-    // A close that reported an error did not shut the listener down, so it is not narrated as a
-    // clean stop and it does not overwrite the non-zero status a failed bind already set.
-    if (closeError) {
-      process.exitCode = 1;
-      return;
-    }
-
     console.log('Server closed');
     process.exitCode = 0;
   });
@@ -179,14 +193,14 @@ function shutdown() {
 }
 
 const rawPortValue = process.env.PORT;
-
-port = resolvePort(rawPortValue);
+const port = resolvePort(rawPortValue);
 
 if (port === null) {
-  // The value is quoted exactly as it was read, so the operator sees what the process saw.
+  // The value is quoted as it was read, with everything outside printable ASCII escaped, so the
+  // operator sees what the process saw without the value altering the line it sits on.
   console.error(
-    `Invalid PORT value "${rawPortValue}". Set PORT to an integer between 1024 and 65535, ` +
-      'or unset it to use 3000.'
+    `Invalid PORT value "${escapeUnprintable(rawPortValue)}". ` +
+      'Set PORT to an integer between 1024 and 65535, or unset it to use 3000.'
   );
   process.exitCode = 1;
 } else {

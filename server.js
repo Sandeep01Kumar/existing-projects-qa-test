@@ -6,20 +6,20 @@ const DEFAULT_PORT = 3000;
 const MIN_PORT = 1024;
 const MAX_PORT = 65535;
 const CONTENT_TYPE = 'text/plain';
-const DIGITS_ONLY = /^[0-9]+$/;
-const CONTROL_CHARACTERS = /[\u0000-\u001F\u007F-\u009F]/g;
+const SHUTDOWN_GRACE_MS = 1000;
 const ROUTES = [{ method: 'GET', path: '/hello', status: 200, body: 'Hello world' }];
 const NOT_FOUND = { status: 404, body: 'Not Found' };
 
 let port;
 let server;
 let shuttingDown = false;
+let forceCloseTimer = null;
 
 /**
  * Resolves the single configuration value the server exposes.
  *
- * The value is trimmed and must then be digits only, so a form such as `3e3` is rejected rather
- * than silently converted to the port it denotes.
+ * The value is trimmed and must then convert to a whole number in MIN_PORT..MAX_PORT, so a padded
+ * value such as ` 3000 ` is accepted while `3000.5` and `65536` are refused.
  *
  * @param {string|null|undefined} rawValue The raw PORT value, as read from process.env.PORT.
  * @returns {number|null} The validated port, DEFAULT_PORT when the value is unset or blank, or
@@ -32,7 +32,7 @@ function resolvePort(rawValue) {
     return DEFAULT_PORT;
   }
 
-  const candidate = DIGITS_ONLY.test(trimmed) ? Number(trimmed) : NaN;
+  const candidate = Number(trimmed);
 
   if (!Number.isInteger(candidate) || candidate < MIN_PORT || candidate > MAX_PORT) {
     return null;
@@ -44,14 +44,14 @@ function resolvePort(rawValue) {
 /**
  * Writes one request line to stdout before the request is answered and before it is routed.
  *
- * The path is the one that was matched, so a query string is neither logged nor routed.
+ * The target is written exactly as it arrived, query string included, because the line records
+ * what the client sent while routing is what narrows it to the pathname.
  *
  * @param {http.IncomingMessage} req The incoming request.
- * @param {string} pathname The pathname derived from the request target.
  * @returns {void}
  */
-function logRequest(req, pathname) {
-  console.log(`${new Date().toISOString()} ${req.method} ${pathname}`);
+function logRequest(req) {
+  console.log(`${new Date().toISOString()} ${req.method} ${req.url}`);
 }
 
 /**
@@ -72,7 +72,7 @@ function sendText(res, statusCode, body) {
 }
 
 /**
- * Runs the request pipeline: derive the pathname, log the request, then answer the route that
+ * Runs the request pipeline: log the request, derive the pathname, then answer the route that
  * matches both method and path, or the fixed not-found response.
  *
  * @param {http.IncomingMessage} req The incoming request.
@@ -80,9 +80,9 @@ function sendText(res, statusCode, body) {
  * @returns {void}
  */
 function handleRequest(req, res) {
-  const pathname = req.url.split('?')[0];
+  logRequest(req);
 
-  logRequest(req, pathname);
+  const pathname = req.url.split('?')[0];
 
   const route = ROUTES.find(
     (candidate) => candidate.method === req.method && candidate.path === pathname
@@ -100,8 +100,8 @@ function handleRequest(req, res) {
  * Reports a bind failure as one actionable line on stderr and leaves the process exiting with
  * status 1.
  *
- * The bind-conflict wording is part of the documented contract, and README.md quotes it verbatim,
- * so the two cannot drift apart.
+ * The bind-conflict sentence is part of the documented contract — README.md quotes it — so an
+ * operator reads a sentence rather than a stack trace.
  *
  * @param {NodeJS.ErrnoException} error The error the server reported.
  * @returns {void}
@@ -109,7 +109,8 @@ function handleRequest(req, res) {
 function onServerError(error) {
   if (error.code === 'EADDRINUSE') {
     console.error(
-      `Port ${port} is already in use. Stop the process using it or set PORT to a different port.`
+      `Cannot bind to port ${port}: address already in use. Stop the process using port ${port} ` +
+        'or start on a different port, e.g. PORT=3001 npm start.'
     );
   } else {
     console.error(`Cannot start server on port ${port}: ${error.code} ${error.message}`);
@@ -123,8 +124,8 @@ function onServerError(error) {
 }
 
 /**
- * Stops the server on SIGINT: stops accepting connections, releases the ones already parked,
- * then reports the close and leaves the process exiting with status 0.
+ * Stops the server on SIGINT: stops accepting connections, releases the ones parked in keep-alive
+ * or never used, then reports the close and leaves the process exiting with status 0.
  *
  * A second delivery returns immediately, so the lines below are written once.
  *
@@ -137,9 +138,18 @@ function shutdown() {
 
   shuttingDown = true;
 
-  console.log('Shutting down server');
+  console.log('Shutting down server on SIGINT');
 
-  server.close(() => {
+  server.close((closeError) => {
+    clearTimeout(forceCloseTimer);
+
+    // A close that reported an error did not shut the listener down, so it is not narrated as a
+    // clean stop and it does not overwrite the non-zero status a failed bind already set.
+    if (closeError) {
+      process.exitCode = 1;
+      return;
+    }
+
     console.log('Server closed');
     process.exitCode = 0;
   });
@@ -153,6 +163,19 @@ function shutdown() {
   if (typeof server.closeIdleConnections === 'function') {
     server.closeIdleConnections();
   }
+
+  // A client that connects without ever sending a request is neither mid-response nor idle in the
+  // runtime's sense, so close() waits on its socket indefinitely and the callback above never
+  // runs. The deadline bounds that wait: whatever is still connected when it expires is torn down,
+  // which lets the close finish. closeAllConnections() arrived in v18.2.0 alongside the call
+  // above, so it is detected the same way, and the timer is unref'd so it cannot itself keep the
+  // process alive.
+  forceCloseTimer = setTimeout(() => {
+    if (typeof server.closeAllConnections === 'function') {
+      server.closeAllConnections();
+    }
+  }, SHUTDOWN_GRACE_MS);
+  forceCloseTimer.unref();
 }
 
 const rawPortValue = process.env.PORT;
@@ -160,17 +183,10 @@ const rawPortValue = process.env.PORT;
 port = resolvePort(rawPortValue);
 
 if (port === null) {
-  // The value is quoted as it was exported, with control characters the one exception: a raw line
-  // feed would split the diagnostic over two stderr lines and an escape byte would drive the
-  // operator's terminal, so those are rendered as \xNN escapes. The wording itself is part of the
-  // documented contract, and README.md quotes it verbatim, so the two cannot drift apart.
-  const quotedValue = String(rawPortValue).replace(
-    CONTROL_CHARACTERS,
-    (character) => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`
-  );
-
+  // The value is quoted exactly as it was read, so the operator sees what the process saw.
   console.error(
-    `Invalid PORT value "${quotedValue}": expected an integer between 1024 and 65535.`
+    `Invalid PORT value "${rawPortValue}". Set PORT to an integer between 1024 and 65535, ` +
+      'or unset it to use 3000.'
   );
   process.exitCode = 1;
 } else {

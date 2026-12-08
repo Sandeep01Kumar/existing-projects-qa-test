@@ -12,7 +12,7 @@ Node.js **18.0.0 or newer**:
 node --version
 ```
 
-That prints a version such as `v22.23.5`. Anything at or above `v18.0.0` runs the server, because the code uses no API newer than 18.0.0. Node.js 18 is itself past end-of-life ([Node.js releases](https://nodejs.org/en/about/previous-releases)), so a current LTS — v22 or newer — is what to install.
+That prints a version such as `v22.23.5`. Anything at or above `v18.0.0` runs the server. The shutdown path is the only place that reaches for APIs newer than that floor — `server.closeIdleConnections()` and `server.closeAllConnections()`, both added in `v18.2.0` — and each one sits behind a `typeof` check, so an 18.0 or 18.1 release skips that connection cleanup instead of failing. Node.js 18 is itself past end-of-life ([Node.js releases](https://nodejs.org/en/about/previous-releases)), so a current LTS — v22 or newer — is what to install.
 
 ## Installation
 
@@ -96,7 +96,7 @@ Content-Length: 9
 Not Found
 ```
 
-Matching ignores the query string, so this is answered exactly as `/hello` was:
+Matching ignores the query string, so this is answered exactly as `/hello` was — though the console keeps the query string, as [Expected output](#expected-output) shows:
 
 ```bash
 curl -i 'http://localhost:3000/hello?name=x'
@@ -122,16 +122,16 @@ Server listening on port 3000
 2026-12-08T08:52:33.306Z GET /hello
 2026-12-08T08:52:33.312Z GET /invalid
 2026-12-08T08:52:33.318Z POST /hello
-2026-12-08T08:52:33.324Z GET /hello
-Shutting down server
+2026-12-08T08:52:33.324Z GET /hello?name=x
+Shutting down server on SIGINT
 Server closed
 ```
 
-Each request line is three fields separated by single spaces: an ISO-8601 timestamp in UTC from `toISOString()`, with millisecond precision and a `Z` suffix; the HTTP method as the runtime reports it, upper case for the standard methods; and the request target the server matched. The target is the pathname alone, which is why the last of the five requests, made for `/hello?name=x`, is logged as `/hello`.
+Each request line is three fields separated by single spaces: an ISO-8601 timestamp in UTC from `toISOString()`, with millisecond precision and a `Z` suffix; the HTTP method as the runtime reports it, upper case for the standard methods; and the request target exactly as the client sent it. The target is logged as it arrived, so the last of the five requests, made for `/hello?name=x`, keeps its query string in the log even though routing matches the pathname component alone.
 
 ## Shutdown
 
-Press CTRL+C in the terminal running the server, or send the same signal from another shell with `kill -INT <pid>`. The server prints `Shutting down server` once, stops accepting connections, releases the port and exits with status `0`:
+Press CTRL+C in the terminal running the server, or send the same signal from another shell with `kill -INT <pid>`. The server prints `Shutting down server on SIGINT` once, stops accepting connections, releases the port and exits with status `0`:
 
 ```bash
 node server.js &
@@ -143,25 +143,27 @@ echo $?
 
 ```text
 Server listening on port 3000
-Shutting down server
+Shutting down server on SIGINT
 Server closed
 0
 ```
 
-The `0` is the server's own exit status, and the port is free once it has printed `Server closed`. The `sleep 1` only gives the process time to install its signal handler before the signal arrives; pressing CTRL+C in the foreground needs no such wait. A second CTRL+C while the shutdown is in progress adds nothing — the handler runs once, so those two lines appear once.
+The `0` is the server's own exit status, and the port is free once it has printed `Server closed`. That block starts a server of its own on port `3000`, so run it in a shell where nothing is already listening there — stop the server you started under [Running](#running) with CTRL+C first, or the new process reports the port as taken instead. The `sleep 1` only gives the process time to install its signal handler before the signal arrives; pressing CTRL+C in the foreground needs no such wait. A second CTRL+C while the shutdown is in progress adds nothing — the handler runs once, so those two lines appear once.
+
+A client that connected but never sent a request does not hold the shutdown open: after a one-second grace period for anything already in flight, the server drops whatever connections remain and completes the stop as described.
 
 ## Configuration
 
-`PORT` is the only setting, and it is read once at startup.
+`PORT` is the only setting, and it is read once at startup. There is no host setting either: the listener takes a port and nothing else, so it binds every interface and a request from another machine on the same network reaches it as readily as one from `localhost`. Nothing in front of it authenticates or filters a request, which is why it is meant for local study.
 
 | | |
 |---|---|
 | Variable | `PORT` |
 | Default | `3000` — used when `PORT` is unset, empty, or only whitespace |
-| Accepted | A whole number from `1024` to `65535`, written as digits only; surrounding whitespace is trimmed |
-| Rejected | Anything else: other text, decimals, exponents, hex numbers, and values outside that range |
+| Accepted | A whole number from `1024` to `65535`; surrounding whitespace is trimmed |
+| Rejected | Anything that is not a whole number in that range — other text, and decimals — or that falls outside it |
 
-Choose another port:
+Choose another port — this starts a server in the foreground on `4000`, so stop it with CTRL+C when you are done:
 
 ```bash
 PORT=4000 node server.js
@@ -179,25 +181,27 @@ echo $?
 ```
 
 ```text
-Invalid PORT value "abc": expected an integer between 1024 and 65535.
+Invalid PORT value "abc". Set PORT to an integer between 1024 and 65535, or unset it to use 3000.
 1
 ```
 
 `3000.5`, `0`, `80`, `65535x` and `65536` are rejected the same way, each quoting the value it read. Ports below `1024` — `80` among them — are refused by that same range check before any bind is attempted, and no flag, argument or other environment variable widens the range, so the server cannot be moved onto a privileged port by configuration.
 
-If the port is already taken, the server says so and exits `1` instead of printing a stack trace:
+If the port is already taken, the server says so and exits `1` instead of printing a stack trace. Keep a server listening on `3000` — the one from [Running](#running) — and start a second one in another shell:
 
 ```bash
 node server.js
+echo $?
 ```
 
 ```text
-Port 3000 is already in use. Stop the process using it or set PORT to a different port.
+Cannot bind to port 3000: address already in use. Stop the process using port 3000 or start on a different port, e.g. PORT=3001 npm start.
+1
 ```
 
 ## Latency check
 
-Ten requests to the greeting, each reporting its total time in seconds:
+The loop measures a server that is already answering, so leave the one from [Running](#running) listening on `3000` and run the loop from a second shell. Ten requests to the greeting, each reporting its total time in seconds:
 
 ```bash
 for i in $(seq 1 10); do curl -s -o /dev/null -w '%{time_total}\n' http://localhost:3000/hello; done

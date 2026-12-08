@@ -100,8 +100,8 @@ function handleRequest(req, res) {
  * Reports a bind failure as one actionable line on stderr and leaves the process exiting with
  * status 1.
  *
- * The bind-conflict wording is part of the documented contract and is asserted by the
- * verification script, so it is kept verbatim.
+ * The bind-conflict wording is part of the documented contract, and README.md quotes it verbatim,
+ * so the two cannot drift apart.
  *
  * @param {NodeJS.ErrnoException} error The error the server reported.
  * @returns {void}
@@ -163,7 +163,7 @@ if (port === null) {
   // The value is quoted as it was exported, with control characters the one exception: a raw line
   // feed would split the diagnostic over two stderr lines and an escape byte would drive the
   // operator's terminal, so those are rendered as \xNN escapes. The wording itself is part of the
-  // documented contract and is asserted by the verification script, so it is kept verbatim.
+  // documented contract, and README.md quotes it verbatim, so the two cannot drift apart.
   const quotedValue = String(rawPortValue).replace(
     CONTROL_CHARACTERS,
     (character) => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`

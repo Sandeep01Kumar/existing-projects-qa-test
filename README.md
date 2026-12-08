@@ -187,7 +187,7 @@ Invalid PORT value "abc". Set PORT to an integer between 1024 and 65535, or unse
 
 `3000.5`, `0`, `80`, `65535x` and `65536` are rejected the same way, each quoting the value it read. Ports below `1024` — `80` among them — are refused by that same range check before any bind is attempted, and no flag, argument or other environment variable widens the range, so the server cannot be moved onto a privileged port by configuration.
 
-If the port is already taken, the server says so and exits `1` instead of printing a stack trace. Keep a server listening on `3000` — the one from [Running](#running) — and start a second one in another shell:
+If the port is already taken, the server says so and exits `1` instead of printing a stack trace. Start a server on `3000` again with the command from [Running](#running) — [Shutdown](#shutdown) stopped the one you had — then start a second one in another shell:
 
 ```bash
 node server.js

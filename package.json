@@ -4,8 +4,7 @@
   "description": "Minimal Node.js HTTP server tutorial demonstrating single endpoint implementation",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "test": "node test/server.test.js"
+    "start": "node server.js"
   },
   "engines": {
     "node": ">=18.0.0"

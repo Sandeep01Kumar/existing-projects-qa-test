@@ -1,326 +1,214 @@
+'use strict';
+
 const http = require('http');
 
-const routes = new Map([['GET /hello', handleHello]]);
+const DEFAULT_PORT = 3000;
+const MIN_PORT = 1024;
+const MAX_PORT = 65535;
+const CONTENT_TYPE = 'text/plain';
+const SHUTDOWN_GRACE_MS = 1000;
+const ROUTES = [{ method: 'GET', path: '/hello', status: 200, body: 'Hello world' }];
+const NOT_FOUND = { status: 404, body: 'Not Found' };
 
-const openSockets = new Set();
+let server;
+let shuttingDown = false;
+let forceCloseTimer = null;
 
 /**
  * Resolves the single configuration value the server exposes.
  *
+ * The value is trimmed and must then convert to a whole number in MIN_PORT..MAX_PORT, so a padded
+ * value such as ` 3000 ` is accepted while `3000.5` and `65536` are refused.
+ *
  * @param {string|null|undefined} rawValue The raw PORT value, as read from process.env.PORT.
- * @returns {number} The validated port, or 3000 when the value is unset or blank.
- * @throws {ConfigError} When the value is not a digit-only integer within 1024-65535.
+ * @returns {number|null} The validated port, DEFAULT_PORT when the value is unset or blank, or
+ *   null when the value is anything but a whole number in MIN_PORT..MAX_PORT.
  */
 function resolvePort(rawValue) {
-  const received = rawValue === undefined || rawValue === null ? '' : String(rawValue);
-  const trimmed = received.trim();
+  const trimmed = rawValue === undefined || rawValue === null ? '' : String(rawValue).trim();
 
   if (trimmed === '') {
-    return 3000;
+    return DEFAULT_PORT;
   }
 
-  const port = /^[0-9]+$/.test(trimmed) ? Number(trimmed) : NaN;
+  const candidate = Number(trimmed);
 
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-    const rendered = received.replace(
-      /[\u0000-\u001F\u007F-\u009F]/g,
-      (character) => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`
-    );
-
-    throw new ConfigError(
-      `Invalid PORT value "${rendered}": expected an integer between 1024 and 65535.`
-    );
+  if (!Number.isInteger(candidate) || candidate < MIN_PORT || candidate > MAX_PORT) {
+    return null;
   }
 
-  return port;
+  return candidate;
 }
 
 /**
- * Marks a rejected PORT value so main() can print the actionable message and exit 1
- * instead of treating it as an unexpected runtime fault.
- */
-class ConfigError extends Error {
-  /**
-   * @param {string} message Actionable description of the rejected configuration value.
-   */
-  constructor(message) {
-    super(message);
-    this.name = 'ConfigError';
-  }
-}
-
-/**
- * Extracts the pathname from a request target.
+ * Renders a value so it can be written to the console without altering the line it sits on.
  *
- * @param {string} rawUrl The request target as reported by req.url.
- * @returns {string} Everything before the first "?", with no decoding or normalisation.
- */
-function getPathname(rawUrl) {
-  return rawUrl.split('?')[0];
-}
-
-/**
- * Keeps an unread request body out of this process's memory and off a connection that
- * cannot carry it. The zero-byte read marks the message as being read, which stops the
- * runtime reading and discarding the upload on the request's behalf once the response is
- * written; none of the body's bytes are read here. When the request has not finished
- * arriving by then — its body is not fully received, which is also true of a small body
- * the parser has not completed — the connection is closed rather than reused: a body left
- * unconsumed cannot be followed by another request on the same connection, and closing
- * stops the rest of the upload being read and sends the client a clean close instead of a
- * reset that would cost it the response.
+ * Every character outside printable ASCII is written as an escape, so a control character cannot
+ * break the line, move the cursor or start a terminal escape sequence, while the field still
+ * records exactly what was read. A byte is written `\xNN`; a character above that range, which has
+ * no byte form, is written `\uNNNN` so each escape stays unambiguous.
  *
- * @param {http.IncomingMessage} req The incoming request.
- * @param {http.ServerResponse} res The response the request is answered with.
- * @returns {void}
+ * @param {string} value The raw value to render.
+ * @returns {string} The value, with every character outside printable ASCII replaced by its escape.
  */
-function refuseUnreadBody(req, res) {
-  const { socket } = req;
+function escapeUnprintable(value) {
+  return String(value).replace(/[^\x20-\x7e]/g, (character) => {
+    const code = character.charCodeAt(0);
 
-  req.read(0);
-
-  res.once('finish', () => {
-    if (req.complete || socket.destroyed) {
-      return;
-    }
-
-    socket.pause();
-    socket.end();
+    return code > 0xff
+      ? `\\u${code.toString(16).padStart(4, '0')}`
+      : `\\x${code.toString(16).padStart(2, '0')}`;
   });
 }
 
 /**
- * Writes one request line to stdout before the request is answered, and before the
- * route lookup in handleRequest.
+ * Writes one request line to stdout before the request is answered and before it is routed.
  *
- * @param {string} method The HTTP method as reported by req.method.
- * @param {string} pathname The pathname derived from the request target.
+ * The target is recorded as it arrived, query string included, with any byte outside printable
+ * ASCII rendered as a `\xNN` escape so the line stays one line, because the field records what the
+ * client sent while routing is what narrows it to the pathname.
+ *
+ * @param {import('http').IncomingMessage} req The incoming request.
  * @returns {void}
  */
-function logRequest(method, pathname) {
-  console.log(`${new Date().toISOString()} ${method} ${pathname}`);
+function logRequest(req) {
+  console.log(`${new Date().toISOString()} ${req.method} ${escapeUnprintable(req.url)}`);
 }
 
 /**
- * Writes a plain-text response through a ServerResponse. Every response handleRequest
- * produces goes through here exactly once, which is what keeps a request path from
- * writing twice; the diverted-request answer frames its own response instead, because
- * the 'connect' and 'upgrade' events hand over a bare socket rather than a response.
+ * Writes a plain-text response. The declared length is counted in bytes rather than characters,
+ * because Content-Length describes the octets on the wire.
  *
- * @param {http.ServerResponse} res The response to write.
+ * @param {import('http').ServerResponse} res The response to write.
  * @param {number} statusCode The HTTP status code to send.
  * @param {string} body The response body, sent without a trailing newline.
  * @returns {void}
  */
-function sendPlainText(res, statusCode, body) {
-  res.statusCode = statusCode;
-  res.setHeader('Content-Type', 'text/plain');
+function sendText(res, statusCode, body) {
+  res.writeHead(statusCode, {
+    'Content-Type': CONTENT_TYPE,
+    'Content-Length': Buffer.byteLength(body),
+  });
   res.end(body);
 }
 
 /**
- * Answers GET /hello.
+ * Runs the request pipeline: log the request, derive the pathname, then answer the route that
+ * matches both method and path, or the fixed not-found response.
  *
- * @param {http.IncomingMessage} req The incoming request.
- * @param {http.ServerResponse} res The response to write.
- * @returns {void}
- */
-function handleHello(req, res) {
-  sendPlainText(res, 200, 'Hello world');
-}
-
-/**
- * Runs the request pipeline: derive the pathname, log the request, then route it to a
- * handler, answer 404, or answer a generic 500 when something throws and the headers are
- * still unsent (the socket is destroyed otherwise).
- *
- * @param {http.IncomingMessage} req The incoming request.
- * @param {http.ServerResponse} res The response to write.
+ * @param {import('http').IncomingMessage} req The incoming request.
+ * @param {import('http').ServerResponse} res The response to write.
  * @returns {void}
  */
 function handleRequest(req, res) {
-  try {
-    const pathname = getPathname(req.url);
+  logRequest(req);
 
-    logRequest(req.method, pathname);
+  const pathname = req.url.split('?')[0];
 
-    // The request body is never read, so it must not be left for the runtime to read and
-    // discard: an upload nobody consumes would otherwise show up in this process's memory.
-    // This also drops a connection whose body has not been fully received when the response
-    // is done, since no further request can be parsed on it.
-    refuseUnreadBody(req, res);
+  const route = ROUTES.find(
+    (candidate) => candidate.method === req.method && candidate.path === pathname
+  );
 
-    const handler = routes.get(`${req.method} ${pathname}`);
-
-    if (handler) {
-      handler(req, res);
-      return;
-    }
-
-    sendPlainText(res, 404, 'Not Found');
-  } catch (error) {
-    const detail = error instanceof Error ? error : new Error(String(error));
-
-    console.error(`Unexpected error: ${detail.message}`);
-    console.error(detail.stack);
-
-    if (res.headersSent) {
-      res.destroy();
-      return;
-    }
-
-    sendPlainText(res, 500, 'Internal Server Error');
-  }
-}
-
-/**
- * Builds the HTTP server: the request listener, the answer to requests Node
- * diverts away from that listener, socket tracking for shutdown, and the
- * bind-failure reporter.
- *
- * @param {number} port The port the server is expected to bind, named in bind-failure messages.
- * @returns {http.Server} The configured server, not yet listening.
- */
-function createAppServer(port) {
-  const server = http.createServer(handleRequest);
-
-  /**
-   * Answers a CONNECT or protocol-upgrade request, which Node diverts from the request
-   * listener: without a listener it would close the socket unanswered. It is logged like
-   * every other request, its 404 is framed by hand because no Content-Length is set, so
-   * "Connection: close" delimits the body, and the socket is destroyed if it stays idle.
-   *
-   * @param {http.IncomingMessage} req The diverted request; only its method and url are read.
-   * @param {import('net').Socket} socket The connection to answer and close.
-   * @returns {void}
-   */
-  const answerDivertedRequest = (req, socket) => {
-    socket.on('error', () => {
-      socket.destroy();
-    });
-
-    try {
-      logRequest(req.method, getPathname(req.url));
-
-      socket.setTimeout(5000, () => {
-        socket.destroy();
-      });
-
-      const response = [
-        'HTTP/1.1 404 Not Found',
-        'Content-Type: text/plain',
-        'Connection: close',
-        '',
-        'Not Found',
-      ].join('\r\n');
-
-      socket.end(response);
-    } catch (error) {
-      const detail = error instanceof Error ? error : new Error(String(error));
-
-      console.error(`Unexpected error: ${detail.message}`);
-      console.error(detail.stack);
-
-      socket.destroy();
-    }
-  };
-
-  server.on('connect', answerDivertedRequest);
-  server.on('upgrade', answerDivertedRequest);
-
-  // An idle keep-alive socket holds server.close() open, and the helpers that
-  // close such sockets postdate the Node 18.0.0 floor, so every socket is tracked
-  // here and destroyed by shutdown().
-  server.on('connection', (socket) => {
-    openSockets.add(socket);
-
-    socket.on('close', () => {
-      openSockets.delete(socket);
-    });
-  });
-
-  server.on('error', (error) => {
-    if (error.code === 'EADDRINUSE') {
-      process.stderr.write(
-        `Port ${port} is already in use.` +
-          ' Stop the process using it or set PORT to a different port.\n',
-        () => process.exit(1)
-      );
-      return;
-    }
-
-    const reason = error.code === undefined ? error.message : error.code;
-    process.stderr.write(
-      `Cannot bind to port ${port} (${reason}). Choose a different port with PORT.\n`,
-      () => process.exit(1)
-    );
-  });
-
-  return server;
-}
-
-/**
- * Reads and validates PORT, starts the server and registers the SIGINT handler.
- *
- * @returns {void}
- */
-function main() {
-  let port;
-
-  try {
-    port = resolvePort(process.env.PORT);
-  } catch (error) {
-    if (error instanceof ConfigError) {
-      console.error(error.message);
-    } else {
-      console.error(error instanceof Error ? error.stack : String(error));
-    }
-
-    process.exitCode = 1;
+  if (route) {
+    sendText(res, route.status, route.body);
     return;
   }
 
-  const server = createAppServer(port);
-
-  // A second CTRL+C while teardown runs must not repeat the log line or re-run close().
-  let shuttingDown = false;
-
-  process.on('SIGINT', () => {
-    if (shuttingDown) {
-      return;
-    }
-
-    shuttingDown = true;
-
-    shutdown(server);
-  });
-
-  server.listen(port, '127.0.0.1', () => {
-    console.log(`Server listening on port ${server.address().port}`);
-  });
+  sendText(res, NOT_FOUND.status, NOT_FOUND.body);
 }
 
 /**
- * Stops accepting connections, closes every open socket and exits the process.
+ * Reports a bind failure as one actionable line on stderr and leaves the process exiting with
+ * status 1.
  *
- * @param {http.Server} server The server to close.
+ * The bind-conflict sentence is part of the documented contract — README.md quotes it — so an
+ * operator reads a sentence rather than a stack trace.
+ *
+ * @param {Error} error The error the server reported.
  * @returns {void}
  */
-function shutdown(server) {
-  console.log('Shutting down server');
+function onServerError(error) {
+  if (error.code === 'EADDRINUSE') {
+    console.error(
+      `Cannot bind to port ${port}: address already in use. Stop the process using port ${port} ` +
+        'or start on a different port, e.g. PORT=3001 npm start.'
+    );
+  } else {
+    console.error(`Cannot start server on port ${port}: ${error.code} ${error.message}`);
+  }
 
-  server.close((error) => {
-    if (error) {
-      process.stderr.write(`Shutdown error: ${error.message}\n`, () => process.exit(1));
-      return;
-    }
+  process.exitCode = 1;
 
-    process.exit(0);
-  });
-
-  for (const socket of openSockets) {
-    socket.destroy();
+  if (server.listening) {
+    server.close();
   }
 }
 
-main();
+/**
+ * Stops the server on SIGINT: stops accepting connections, releases the sockets parked in
+ * keep-alive or never used when the runtime provides the connection-closing helpers, then reports
+ * the close and leaves the process exiting with status 0.
+ *
+ * A second delivery returns immediately, so the lines below are written once.
+ *
+ * @returns {void}
+ */
+function shutdown() {
+  if (shuttingDown) {
+    return;
+  }
+
+  shuttingDown = true;
+
+  console.log('Shutting down server on SIGINT');
+
+  server.close(() => {
+    clearTimeout(forceCloseTimer);
+    console.log('Server closed');
+    process.exitCode = 0;
+  });
+
+  // closeIdleConnections() arrived in v18.2.0 while the floor here is v18.0.0, so it is detected
+  // rather than assumed. It runs after close() because that order avoids a race with a
+  // connection arriving between the two calls, and it is what releases sockets parked in
+  // keep-alive instead of waiting out the runtime's idle timeout. Nothing here terminates the
+  // process directly, because an immediate exit would risk truncating these lines before they
+  // flush; the exit status is set through process.exitCode and the event loop drains on its own.
+  if (typeof server.closeIdleConnections === 'function') {
+    server.closeIdleConnections();
+  }
+
+  // A client that connects without ever sending a request is neither mid-response nor idle in the
+  // runtime's sense, so close() waits on its socket indefinitely and the callback above never
+  // runs. The deadline bounds that wait: whatever is still connected when it expires is torn down,
+  // which lets the close finish. closeAllConnections() arrived in v18.2.0 alongside the call
+  // above, so it is detected the same way, and the timer is unref'd so it cannot itself keep the
+  // process alive.
+  forceCloseTimer = setTimeout(() => {
+    if (typeof server.closeAllConnections === 'function') {
+      server.closeAllConnections();
+    }
+  }, SHUTDOWN_GRACE_MS);
+  forceCloseTimer.unref();
+}
+
+const rawPortValue = process.env.PORT;
+const port = resolvePort(rawPortValue);
+
+if (port === null) {
+  // The value is quoted as it was read, with everything outside printable ASCII escaped, so the
+  // operator sees what the process saw without the value altering the line it sits on.
+  console.error(
+    `Invalid PORT value "${escapeUnprintable(rawPortValue)}". ` +
+      'Set PORT to an integer between 1024 and 65535, or unset it to use 3000.'
+  );
+  process.exitCode = 1;
+} else {
+  server = http.createServer(handleRequest);
+  server.on('error', onServerError);
+  process.on('SIGINT', shutdown);
+
+  server.listen(port, () => {
+    console.log(`Server listening on port ${port}`);
+  });
+}
